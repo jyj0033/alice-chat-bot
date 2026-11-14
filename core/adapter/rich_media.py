@@ -1,6 +1,6 @@
 """富媒体消息的可选增强。
 
-转发消息通过 NapCat API 展开；链接预览使用带 SSRF 防护的短请求；图片 OCR
+转发消息优先使用段里已带的节点；缺失时才通过 NapCat API（get_forward_msg）展开。官方通道没有该接口，必须在解析阶段把聊天记录节点填进段数据；链接预览使用带 SSRF 防护的短请求；图片 OCR
 默认关闭，仅在明确对机器人说且管理员主动启用时调用。所有增强失败都只回退为
 原占位符，不阻塞正常聊天。
 """
@@ -62,6 +62,86 @@ class VisionResult:
     uncertain: bool = True
 
 
+
+# 与 config.yaml 里 rich_media.forward 的默认值保持一致，官方通道解析
+# 聊天记录时也用这两项做截断，不另发明一套限额。
+DEFAULT_FORWARD_MAX_NODES = 12
+DEFAULT_FORWARD_MAX_CHARS = 600
+
+
+def collect_forward_nodes(payload: Any) -> list[Any]:
+    """从转发/聊天记录载荷里取出节点列表。"""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for key in ("messages", "message", "content", "nodes"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            nested = collect_forward_nodes(value)
+            if nested:
+                return nested
+    data = payload.get("data")
+    if data is not payload:
+        return collect_forward_nodes(data)
+    return []
+
+
+def render_forward_node(node: Any) -> tuple[str, str]:
+    """把一个转发节点收成（发送者, 可读正文）。嵌套转发不递归展开。"""
+    if not isinstance(node, dict):
+        return "", str(node)[:120]
+    data = node.get("data", {}) if node.get("type") == "node" else node
+    if not isinstance(data, dict):
+        return "", ""
+    sender_data = data.get("sender", {}) or {}
+    sender = str(
+        data.get("nickname")
+        or data.get("name")
+        or (sender_data.get("card") if isinstance(sender_data, dict) else "")
+        or (sender_data.get("nickname") if isinstance(sender_data, dict) else "")
+        or ""
+    )[:40]
+    content = data.get("content", data.get("message", ""))
+    segments = parse_message_segments(content)
+    text = render_segments(segments)
+    return sender, text[:160]
+
+
+def summarize_forward_nodes(
+    payload: Any,
+    *,
+    max_nodes: int = DEFAULT_FORWARD_MAX_NODES,
+    max_chars: int = DEFAULT_FORWARD_MAX_CHARS,
+) -> str:
+    """把转发/聊天记录收成一段给上下文用的摘要。"""
+    max_nodes = max(1, int(max_nodes))
+    max_chars = max(100, int(max_chars))
+    nodes = collect_forward_nodes(payload)
+    if not nodes:
+        return ""
+    excerpts: list[str] = []
+    for node in nodes[:max_nodes]:
+        sender, content = render_forward_node(node)
+        if not content:
+            continue
+        excerpt = f"{sender}：{content}" if sender else content
+        excerpts.append(excerpt[:120])
+    if not excerpts:
+        return ""
+    total = len(nodes)
+    suffix = "；".join(excerpts)
+    if total > len(excerpts):
+        suffix += f"；另有{total - len(excerpts)}条"
+    summary = f"[合并转发，共{total}条：{suffix}]"
+    clipped = summary[:max_chars].rstrip("；")
+    if len(summary) > max_chars and not clipped.endswith("]"):
+        clipped = clipped.rstrip("，,。.;； ") + "…]"
+    return clipped
+
+
 ApiCaller = Callable[[str, dict[str, Any], float | None], Awaitable[Any]]
 
 
@@ -83,8 +163,8 @@ class RichMediaEnricher:
         forward = config.get("forward", {}) or {}
         self.forward_enabled = bool(forward.get("enabled", True))
         self.forward_expand_undirected = bool(forward.get("expand_when_undirected", True))
-        self.forward_max_nodes = max(1, int(forward.get("max_nodes", 12)))
-        self.forward_max_chars = max(100, int(forward.get("max_chars", 600)))
+        self.forward_max_nodes = max(1, int(forward.get("max_nodes", DEFAULT_FORWARD_MAX_NODES)))
+        self.forward_max_chars = max(100, int(forward.get("max_chars", DEFAULT_FORWARD_MAX_CHARS)))
         self.forward_timeout = max(0.5, float(forward.get("timeout", 5.0)))
 
         links = config.get("links", {}) or {}
@@ -265,7 +345,13 @@ class RichMediaEnricher:
     async def _expand_forward(self, segment: MessageSegment) -> bool:
         payload: Any = segment.data.get("content")
         forward_id = str(segment.data.get("id") or segment.file_id or "")
-        if not payload and forward_id:
+        # 官方通道的聊天记录已经把节点放进 data.content，禁止再走
+        # NapCat 的 get_forward_msg（官方没有这个接口）。
+        official_ready = (
+            bool(segment.data.get("skip_remote_expand"))
+            or str(segment.data.get("source") or "") == "official"
+        )
+        if not payload and forward_id and not official_ready:
             try:
                 payload = await self.api_call(
                     "get_forward_msg",
@@ -277,67 +363,21 @@ class RichMediaEnricher:
                 logger.debug("获取转发消息失败（%s）：%s", forward_id, exc)
                 return False
 
-        nodes = self._forward_nodes(payload)
-        if not nodes:
+        summary = summarize_forward_nodes(
+            payload,
+            max_nodes=self.forward_max_nodes,
+            max_chars=self.forward_max_chars,
+        )
+        if not summary:
             return False
-
-        excerpts: list[str] = []
-        for node in nodes[:self.forward_max_nodes]:
-            sender, content = self._render_forward_node(node)
-            if not content:
-                continue
-            excerpt = f"{sender}：{content}" if sender else content
-            excerpts.append(excerpt[:120])
-
-        if not excerpts:
-            return False
-        total = len(nodes)
-        suffix = "；".join(excerpts)
-        if total > len(excerpts):
-            suffix += f"；另有{total - len(excerpts)}条"
-        summary = f"[合并转发，共{total}条：{suffix}]"
-        segment.summary = summary[:self.forward_max_chars].rstrip("；")
-        if len(summary) > self.forward_max_chars and not segment.summary.endswith("]"):
-            segment.summary = segment.summary.rstrip("，,。.;； ") + "…]"
+        segment.summary = summary
         return True
 
     def _forward_nodes(self, payload: Any) -> list[Any]:
-        if isinstance(payload, list):
-            return payload
-        if not isinstance(payload, dict):
-            return []
-        for key in ("messages", "message", "content", "nodes"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return value
-            if isinstance(value, dict):
-                nested = self._forward_nodes(value)
-                if nested:
-                    return nested
-        data = payload.get("data")
-        if data is not payload:
-            return self._forward_nodes(data)
-        return []
+        return collect_forward_nodes(payload)
 
     def _render_forward_node(self, node: Any) -> tuple[str, str]:
-        if not isinstance(node, dict):
-            return "", str(node)[:120]
-        data = node.get("data", {}) if node.get("type") == "node" else node
-        if not isinstance(data, dict):
-            return "", ""
-        sender_data = data.get("sender", {}) or {}
-        sender = str(
-            data.get("nickname")
-            or data.get("name")
-            or (sender_data.get("card") if isinstance(sender_data, dict) else "")
-            or (sender_data.get("nickname") if isinstance(sender_data, dict) else "")
-            or ""
-        )[:40]
-        content = data.get("content", data.get("message", ""))
-        segments = parse_message_segments(content)
-        # 嵌套转发不递归获取，防止深层展开和循环。
-        text = render_segments(segments)
-        return sender, text[:160]
+        return render_forward_node(node)
 
     async def _preview_link(self, segment: MessageSegment) -> bool:
         url = segment.url

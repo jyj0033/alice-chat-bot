@@ -41,7 +41,12 @@ from .rich_content import (
     render_outer_text,
     render_segments,
 )
-from .rich_media import RichMediaEnricher
+from .rich_media import (
+    DEFAULT_FORWARD_MAX_CHARS,
+    DEFAULT_FORWARD_MAX_NODES,
+    RichMediaEnricher,
+    summarize_forward_nodes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +76,14 @@ OP_HEARTBEAT_ACK = 11
 
 GROUP_EVENTS = frozenset({"GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"})
 C2C_EVENTS = frozenset({"C2C_MESSAGE_CREATE"})
+
+# 官方 msg_elements / 事件 message_type（见群消息事件文档）
+# 0=普通文本, 3=结构化卡片, 101=并行消息, 102=聊天记录, 103=引用消息
+ELEMENT_TEXT = 0
+ELEMENT_CARD = 3
+ELEMENT_PARALLEL = 101
+ELEMENT_FORWARD = 102
+ELEMENT_QUOTE = 103
 
 # 官方回「被限频 / 频率超限」的错误码（见官方文档的错误码表）：
 #   1100100 安全打击:消息被限频
@@ -107,6 +120,17 @@ MEDIA_IMAGE_TYPES = {
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
+
+
+
+def _coerce_element_type(value: Any) -> int | None:
+    """把官方 message_type 收成整数；缺省或无法解析时返回 None。"""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class OfficialAPIError(RuntimeError):
@@ -930,6 +954,160 @@ class OfficialQQAdapter(PlatformAdapter):
                 )
         return segments
 
+    @staticmethod
+    def _quote_element(event_msg_type: int | None, elements: list[dict]) -> dict | None:
+        """找出引用元素。只有 103 才当引用，避免把聊天记录的第一条误写成引用。
+
+        官方示例里事件 ``message_type=103`` 时，元素上也可能不带类型，
+        这时退回第一条元素，保持既有引用行为。
+        """
+        for item in elements:
+            if _coerce_element_type(item.get("message_type")) == ELEMENT_QUOTE:
+                return item
+        if event_msg_type == ELEMENT_QUOTE and elements:
+            return elements[0]
+        return None
+
+    def _forward_record_nodes(self, event_msg_type: int | None, elements: list[dict]) -> list[dict]:
+        """抽出聊天记录节点。支持「事件本身是 102」和「元素包一层 102」。"""
+        nodes: list[dict] = []
+        wrappers = [
+            item
+            for item in elements
+            if _coerce_element_type(item.get("message_type")) == ELEMENT_FORWARD
+        ]
+        if wrappers:
+            for wrapper in wrappers:
+                nested = [
+                    item
+                    for item in (wrapper.get("msg_elements") or [])
+                    if isinstance(item, dict)
+                ]
+                if nested:
+                    nodes.extend(nested)
+                else:
+                    nodes.append(wrapper)
+            return nodes
+        if event_msg_type == ELEMENT_FORWARD:
+            return list(elements)
+        return []
+
+    def _parallel_source_elements(
+        self, event_msg_type: int | None, elements: list[dict]
+    ) -> list[dict]:
+        """抽出并行消息的各段。结构与聊天记录类似，可能包一层 101。"""
+        wrappers = [
+            item
+            for item in elements
+            if _coerce_element_type(item.get("message_type")) == ELEMENT_PARALLEL
+        ]
+        if wrappers:
+            collected: list[dict] = []
+            for wrapper in wrappers:
+                nested = [
+                    item
+                    for item in (wrapper.get("msg_elements") or [])
+                    if isinstance(item, dict)
+                ]
+                if nested:
+                    collected.extend(nested)
+                else:
+                    collected.append(wrapper)
+            return collected
+        if event_msg_type == ELEMENT_PARALLEL:
+            return list(elements)
+        return []
+
+    def _element_content_segments(self, element: dict, *, depth: int = 0) -> list[dict]:
+        """把一个官方元素收成 OneBot 风格的段（文本 + 附件 + 卡片）。"""
+        segments: list[dict] = []
+        text = str(element.get("content") or "").strip()
+        if text:
+            segments.append({"type": "text", "data": {"text": text}})
+        ark_data = element.get("ark_data") or {}
+        if isinstance(ark_data, dict) and ark_data:
+            segments.append({"type": "json", "data": {"data": ark_data}})
+        segments.extend(self._attachment_segments(element.get("attachments") or []))
+        if depth < 1:
+            for nested in element.get("msg_elements") or []:
+                if isinstance(nested, dict):
+                    nested_type = _coerce_element_type(nested.get("message_type"))
+                    # 嵌套的记录/引用不再往下拆，避免把整段聊天记录摊进这一条。
+                    if nested_type in (ELEMENT_FORWARD, ELEMENT_QUOTE, ELEMENT_PARALLEL):
+                        continue
+                    segments.extend(self._element_content_segments(nested, depth=depth + 1))
+        return segments
+
+    def _parallel_segments(
+        self,
+        event_msg_type: int | None,
+        elements: list[dict],
+        outer_text: str,
+    ) -> list[dict]:
+        """并行消息拆成多段，去掉与外层 content 重复的那一段正文。"""
+        segments: list[dict] = []
+        for item in self._parallel_source_elements(event_msg_type, elements):
+            item_text = str(item.get("content") or "").strip()
+            parts = self._element_content_segments(item)
+            if item_text and item_text == outer_text:
+                parts = [
+                    part
+                    for part in parts
+                    if not (
+                        part.get("type") == "text"
+                        and str((part.get("data") or {}).get("text") or "").strip()
+                        == outer_text
+                    )
+                ]
+            segments.extend(parts)
+        return segments
+
+    def _forward_limits(self) -> tuple[int, int]:
+        forward = ((self.config.get("rich_media") or {}).get("forward") or {})
+        max_nodes = max(1, int(forward.get("max_nodes", DEFAULT_FORWARD_MAX_NODES)))
+        max_chars = max(100, int(forward.get("max_chars", DEFAULT_FORWARD_MAX_CHARS)))
+        return max_nodes, max_chars
+
+    def _forward_segment(self, event_msg_type: int | None, elements: list[dict]) -> dict | None:
+        """把聊天记录收成一段 forward，节点已展开，不必再调 get_forward_msg。"""
+        raw_nodes = self._forward_record_nodes(event_msg_type, elements)
+        if not raw_nodes:
+            return None
+        nodes: list[dict] = []
+        for raw in raw_nodes:
+            author = raw.get("author") or {}
+            nickname = ""
+            if isinstance(author, dict):
+                nickname = str(author.get("username") or "")
+            nodes.append({
+                "nickname": nickname,
+                "content": self._element_content_segments(raw),
+            })
+        return {
+            "type": "forward",
+            "data": {
+                "content": nodes,
+                "source": "official",
+                "skip_remote_expand": True,
+            },
+        }
+
+    def _apply_official_forward_summaries(self, parsed: list) -> None:
+        max_nodes, max_chars = self._forward_limits()
+        for segment in parsed:
+            if getattr(segment, "type", "") != "forward":
+                continue
+            data = getattr(segment, "data", None) or {}
+            if str(data.get("source") or "") != "official" and not data.get("skip_remote_expand"):
+                continue
+            summary = summarize_forward_nodes(
+                data.get("content"),
+                max_nodes=max_nodes,
+                max_chars=max_chars,
+            )
+            if summary:
+                segment.summary = summary
+
     def _build_common_message(
         self,
         data: dict,
@@ -946,7 +1124,10 @@ class OfficialQQAdapter(PlatformAdapter):
 
         mentions = [m for m in (data.get("mentions") or []) if isinstance(m, dict)]
         ark_data = data.get("ark_data") or {}
-        msg_elements = data.get("msg_elements") or []
+        event_msg_type = _coerce_element_type(data.get("message_type"))
+        msg_elements = [
+            item for item in (data.get("msg_elements") or []) if isinstance(item, dict)
+        ]
 
         # 卡片（message_type=3）：走 rich_content 的卡片解析，复用现成逻辑
         if isinstance(ark_data, dict) and ark_data:
@@ -954,26 +1135,28 @@ class OfficialQQAdapter(PlatformAdapter):
 
         segments.extend(self._attachment_segments(data.get("attachments") or []))
 
-        # 引用消息（message_type=103）：被引用的正文放在 msg_elements 里
+        # msg_elements 按类型分流，不能一律当成引用：
+        # 103=引用（正文仍只放说话人自己的话，原句进 quoted_content）；
+        # 102=聊天记录（做成 forward 摘要）；
+        # 101=并行消息（拆成多段文本/附件）。
         quoted_author_id = ""
         quoted_ref_idx = ""
         quoted_content = ""
-        if isinstance(msg_elements, list) and msg_elements:
-            first = msg_elements[0]
-            if isinstance(first, dict):
-                quoted_ref_idx = str(first.get("msg_idx") or "")
-                quoted_content = str(first.get("content") or "")
-                author = first.get("author") or {}
-                if isinstance(author, dict):
-                    quoted_author_id = str(
-                        author.get("member_openid") or author.get("id") or ""
-                    )
-                    if author.get("bot"):
-                        # 引用的是机器人自己的消息 → 用规范 bot id，上层才能
-                        # 判断出「这条消息是在回复机器人」。
-                        quoted_author_id = self._canonical_bot_id()
-                        if author.get("id"):
-                            self._bot_ids.add(str(author["id"]))
+        quote_element = self._quote_element(event_msg_type, msg_elements)
+        if quote_element is not None:
+            quoted_ref_idx = str(quote_element.get("msg_idx") or "")
+            quoted_content = str(quote_element.get("content") or "")
+            author = quote_element.get("author") or {}
+            if isinstance(author, dict):
+                quoted_author_id = str(
+                    author.get("member_openid") or author.get("id") or ""
+                )
+                if author.get("bot"):
+                    # 引用的是机器人自己的消息 → 用规范 bot id，上层才能
+                    # 判断出「这条消息是在回复机器人」。
+                    quoted_author_id = self._canonical_bot_id()
+                    if author.get("id"):
+                        self._bot_ids.add(str(author["id"]))
         # 被引用的正文单独存（Message.quoted_content），不拼进正文。
         # 早先这里当成普通文本段拼在说话人自己的话后面，而渲染层又是
         # 直接 "".join(...) 无分隔符拼接，结果引用内容和本人说的话黏成
@@ -981,12 +1164,22 @@ class OfficialQQAdapter(PlatformAdapter):
         # → 「爱丽丝，来点幕后黑手的小说灵魂原来还有分辨率的吗……？」。
         # 引用的是机器人自己时更糟：机器人的话被记成了群友说的话。
 
+        outer_text_value = str(data.get("content") or "").strip()
+        segments.extend(
+            self._parallel_segments(event_msg_type, msg_elements, outer_text_value)
+        )
+        forward_segment = self._forward_segment(event_msg_type, msg_elements)
+        if forward_segment is not None:
+            segments.append(forward_segment)
+
         ext = self._parse_ext(data)
         own_ref_idx = str(ext.get("msg_idx") or "")
         if own_ref_idx:
             self._ref_idx_by_msg_id[message_id] = own_ref_idx
             self._msg_id_by_ref_idx[own_ref_idx] = message_id
-        if not quoted_ref_idx:
+        # 只有确认是引用时，才用 ext.ref_msg_idx 补引用目标；
+        # 聊天记录事件也可能带各种 idx，不能据此当成回复。
+        if quote_element is not None and not quoted_ref_idx:
             quoted_ref_idx = str(ext.get("ref_msg_idx") or "")
 
         # @ 判定
@@ -1033,6 +1226,7 @@ class OfficialQQAdapter(PlatformAdapter):
         reply_to_qq = quoted_author_id or None
 
         parsed = parse_message_segments(segments)
+        self._apply_official_forward_summaries(parsed)
         rendered = render_segments(parsed)
         return Message(
             message_id=message_id,
