@@ -57,6 +57,12 @@ def normalize_minimax_provider(provider):
     ):
         normalized["provider_type"] = "openai_compatible"
         normalized["base_url"] = MINIMAX_OPENAI_BASE_URL
+    else:
+        # provider_type 为空串时上面已兜底成 openai_compatible，这里必须写回。
+        # 否则 create_provider('') 会抛 "Unknown provider type"，
+        # 面板「测试」按钮就是这么坏的（运行时 main.py 的
+        # _normalize_llm_provider_config 是同样处理，两边要一致）。
+        normalized["provider_type"] = provider_type
     return normalized
 
 

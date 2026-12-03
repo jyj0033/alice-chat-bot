@@ -1539,6 +1539,7 @@
                                 <label>Provider 类型</label>
                                 <select id="provider-type">
                                     <option value="openai_compatible">OpenAI 兼容</option>
+                                    <option value="responses">OpenAI Responses（支持服务端联网搜索）</option>
                                     <option value="anthropic">Anthropic (Claude)</option>
                                     <option value="deepseek">DeepSeek / OpenAI 兼容</option>
                                 </select>
@@ -3145,7 +3146,18 @@
             document.getElementById('provider-api-key').value = '';
             document.getElementById('provider-base-url').value = provider.base_url || '';
             document.getElementById('provider-model').value = provider.model || '';
-            document.getElementById('provider-type').value = provider.provider_type || 'openai_compatible';
+            const typeSelect = document.getElementById('provider-type');
+            typeSelect.value = provider.provider_type || 'openai_compatible';
+            if (!typeSelect.value && provider.provider_type) {
+                // 下拉框里没有这个类型时 select.value 会被浏览器置空，
+                // 保存就会把 provider_type 写成空串。临时补一个选项，
+                // 别让它静默把配置改掉。
+                const opt = document.createElement('option');
+                opt.value = provider.provider_type;
+                opt.textContent = provider.provider_type + '（自定义）';
+                typeSelect.appendChild(opt);
+                typeSelect.value = provider.provider_type;
+            }
             document.getElementById('provider-timeout').value = provider.timeout || 120;
             document.getElementById('provider-temperature').value = provider.temperature || 0.8;
             document.getElementById('provider-max-tokens').value = provider.max_tokens || 2000;
