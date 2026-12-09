@@ -84,7 +84,11 @@ class MediaLifecycleTests(unittest.IsolatedAsyncioTestCase):
         try:
             await entered.wait()
             await asyncio.sleep(0)
-            self.assertTrue(bot._cancel_pending_group_interjection(self._message(message_id="next")))
+            self.assertTrue(
+                bot._cancel_pending_group_interjection(
+                    self._message(message_id="next", mentioned_me=True)
+                )
+            )
             with self.assertRaises(asyncio.CancelledError):
                 await reply
             self.assertFalse(enrichment.cancelled())

@@ -357,10 +357,12 @@ class MergeFlavorHistoryTests(unittest.TestCase):
         self.assertIn("看过了", flavor["catchphrases"])
         self.assertEqual(stats["catchphrases"]["看过了"]["miss"], 1)
 
-    def test_two_missing_rounds_drop_unstable_term(self):
+    def test_three_missing_rounds_drop_unstable_term(self):
         flavor, stats = merge_flavor_history({}, {}, {"catchphrases": ["看过了"]})
-        flavor, stats = merge_flavor_history(flavor, stats, {"catchphrases": ["乐子"]})
-        flavor, stats = merge_flavor_history(flavor, stats, {"catchphrases": ["乐子"]})
+        for _ in range(3):
+            flavor, stats = merge_flavor_history(
+                flavor, stats, {"catchphrases": ["乐子"]}
+            )
         self.assertNotIn("看过了", flavor["catchphrases"])
         self.assertNotIn("看过了", stats["catchphrases"])
 

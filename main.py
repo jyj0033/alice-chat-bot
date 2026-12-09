@@ -3745,13 +3745,13 @@ class GroupChatBot:
                         logger.info("[发送复核] %s，放弃草稿", divert_reason)
                         return
 
-            # 普通插话等待期间如果出现了新消息，先对最新消息重新做动态
-            # 目标判断；定向回复仍保留原始问题，不被旁边的新话题带走。
+            # 普通插话等待期间如果局势真的变了（换了对话对象，或新消息堆到
+            # 阈值），先对最新消息重新做动态目标判断；单纯有人接着闲聊不算，
+            # 否则草稿会被一条无关消息带偏去答新话题。定向回复仍保留原问题。
             if (
                 message.message_type == "group"
                 and not explicit_directed
-                and decision.get("context_marker")
-                != self._latest_user_context_marker(session_id)
+                and self._interjection_draft_stale(session_id, decision)
             ):
                 latest_item = self._latest_user_context_message(session_id)
                 latest_judgement = await self._judge_context_message(

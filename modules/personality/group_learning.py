@@ -458,8 +458,9 @@ def sanitize_nicknames(
 
 # 连着出现几轮就算"稳定"：稳定词不再因为一两轮没出现被删掉。
 STABLE_STREAK = 3
-# 还没稳定的词，连续几轮没出现才删。
-MISS_TOLERANCE = 2
+# 还没稳定的词，连续几轮没出现才删。给到 3 轮（约 3 天）：模型每轮列出的
+# 口头禅本来就有抖动，两轮就删会把「都是为人民服务」这种真词误伤。
+MISS_TOLERANCE = 3
 # 稳定词多久没出现算过期。
 STABLE_EXPIRY_DAYS = 30
 MAX_CATCHPHRASES = 6
