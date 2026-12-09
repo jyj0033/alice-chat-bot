@@ -5,7 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from modules.personality.group_learning import (
     clean_message_text,
@@ -15,6 +15,7 @@ from modules.personality.group_learning import (
     load_all_learned,
     load_learned,
     load_universal_style,
+    merge_flavor_history,
     recent_messages_by_session,
     recent_text_by_session,
     sanitize_nicknames,
@@ -256,6 +257,157 @@ class UniversalStyleFileTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{ 坏掉的", encoding="utf-8")
         self.assertEqual(load_universal_style(self.path), {})
+
+
+class NicknameEvidenceTests(unittest.TestCase):
+    """称呼必须真的被用来叫 Bot，群友的简称（森 ⊂ 喵～晓森）不能混进来。"""
+
+    def test_substring_of_member_name_is_rejected(self):
+        texts = ["森书记今天没来", "牢森呢", "森某又是你"] * 2
+        self.assertEqual(
+            sanitize_nicknames(
+                ["森"], texts, member_names=["喵～晓森"], min_hits=2
+            ),
+            [],
+        )
+
+    def test_member_variant_rejected_even_with_addressed_evidence(self):
+        # 同一批语料：只有等到有人直接对 Bot 说「森在吗」，才算称呼。
+        texts = ["森书记今天没来", "牢森呢", "森在吗"]
+        self.assertEqual(
+            sanitize_nicknames(
+                ["森"],
+                texts,
+                member_names=["喵～晓森"],
+                min_hits=2,
+                bot_texts=["森在吗"],
+            ),
+            [],
+        )
+
+    def test_chatter_only_term_is_rejected_when_bot_texts_given(self):
+        texts = ["乐子来了", "乐子呢", "乐子真多"]
+        self.assertEqual(
+            sanitize_nicknames(
+                ["乐子"],
+                texts,
+                min_hits=2,
+                bot_texts=["爱丽丝在吗", "小艾你说呢"],
+            ),
+            [],
+        )
+
+    def test_missing_bot_texts_falls_back(self):
+        texts = ["乐子来了", "乐子呢", "乐子真多"]
+        self.assertEqual(
+            sanitize_nicknames(["乐子"], texts, min_hits=2), ["乐子"]
+        )
+
+    def test_addressed_nickname_is_kept(self):
+        # 「艾姐」是「小艾」派生出来的叫法，独立出现过、又是直接对 Bot 说的，
+        # 应该留下（换成「小艾姐」就会被 known_names 的擦除吃掉，见下一条）。
+        texts = ["艾姐在吗", "艾姐你说话啊", "小艾姐也在"]
+        self.assertEqual(
+            sanitize_nicknames(
+                ["艾姐"],
+                texts,
+                known_names=["爱丽丝", "小艾"],
+                member_names=["老王"],
+                min_hits=2,
+                bot_texts=["艾姐在吗", "艾姐你说话啊"],
+            ),
+            ["艾姐"],
+        )
+
+    def test_derived_form_only_inside_known_name_is_dropped(self):
+        # 「小艾姐」的每次出现都含着已知名「小艾」，擦掉之后没有独立命中，
+        # 属于搭便车，不能算成称呼。
+        texts = ["小艾姐在吗", "小艾姐你说话啊"]
+        self.assertEqual(
+            sanitize_nicknames(
+                ["小艾姐"],
+                texts,
+                known_names=["爱丽丝", "小艾"],
+                min_hits=2,
+                bot_texts=texts,
+            ),
+            [],
+        )
+
+
+class MergeFlavorHistoryTests(unittest.TestCase):
+    def test_first_round_starts_streak(self):
+        flavor, stats = merge_flavor_history({}, {}, {"catchphrases": ["看过了"]})
+        self.assertEqual(flavor["catchphrases"], ["看过了"])
+        self.assertEqual(stats["catchphrases"]["看过了"]["streak"], 1)
+
+    def test_repeated_round_increases_streak(self):
+        _, stats = merge_flavor_history({}, {}, {"catchphrases": ["看过了"]})
+        _, stats = merge_flavor_history(
+            {"catchphrases": ["看过了"]}, stats, {"catchphrases": ["看过了"]}
+        )
+        self.assertEqual(stats["catchphrases"]["看过了"]["streak"], 2)
+        self.assertEqual(stats["catchphrases"]["看过了"]["miss"], 0)
+
+    def test_one_missing_round_is_tolerated(self):
+        flavor, stats = merge_flavor_history({}, {}, {"catchphrases": ["看过了"]})
+        flavor, stats = merge_flavor_history(
+            flavor, stats, {"catchphrases": ["乐子"]}, max_items=6
+        )
+        self.assertIn("看过了", flavor["catchphrases"])
+        self.assertEqual(stats["catchphrases"]["看过了"]["miss"], 1)
+
+    def test_two_missing_rounds_drop_unstable_term(self):
+        flavor, stats = merge_flavor_history({}, {}, {"catchphrases": ["看过了"]})
+        flavor, stats = merge_flavor_history(flavor, stats, {"catchphrases": ["乐子"]})
+        flavor, stats = merge_flavor_history(flavor, stats, {"catchphrases": ["乐子"]})
+        self.assertNotIn("看过了", flavor["catchphrases"])
+        self.assertNotIn("看过了", stats["catchphrases"])
+
+    def test_stable_term_survives_misses(self):
+        flavor = {"catchphrases": ["看过了"]}
+        stats = {"catchphrases": {"看过了": {"streak": 5, "miss": 0, "last_seen": datetime.now().isoformat()}}}
+        for _ in range(3):
+            flavor, stats = merge_flavor_history(
+                flavor, stats, {"catchphrases": ["乐子"]}
+            )
+        self.assertIn("看过了", flavor["catchphrases"])
+
+    def test_stable_term_expires_after_a_month(self):
+        last_seen = (datetime.now() - timedelta(days=40)).isoformat()
+        flavor = {"catchphrases": ["看过了"]}
+        stats = {"catchphrases": {"看过了": {"streak": 5, "miss": 0, "last_seen": last_seen}}}
+        flavor, _ = merge_flavor_history(flavor, stats, {"catchphrases": ["乐子"]})
+        self.assertNotIn("看过了", flavor["catchphrases"])
+
+    def test_output_is_capped_and_sorted_by_streak(self):
+        previous = {"catchphrases": ["老词"]}
+        previous_stats = {
+            "catchphrases": {
+                "老词": {"streak": 4, "miss": 0, "last_seen": datetime.now().isoformat()}
+            }
+        }
+        current = {"catchphrases": ["新词"]}
+        flavor, _ = merge_flavor_history(previous, previous_stats, current)
+        self.assertEqual(flavor["catchphrases"], ["老词", "新词"])
+
+        many = {"catchphrases": [f"词{i}" for i in range(10)]}
+        flavor, stats = merge_flavor_history({}, {}, many, max_items=6)
+        self.assertEqual(len(flavor["catchphrases"]), 6)
+        self.assertEqual(len(stats["catchphrases"]), 6)
+
+    def test_empty_round_keeps_previous_nicknames(self):
+        flavor, _ = merge_flavor_history(
+            {"bot_nicknames": ["小艾姐"]}, {}, {"catchphrases": []}
+        )
+        self.assertEqual(flavor["bot_nicknames"], ["小艾姐"])
+
+    def test_broken_stats_do_not_crash(self):
+        flavor, stats = merge_flavor_history(
+            {}, {"catchphrases": {"怪词": "not-a-dict"}}, {"catchphrases": ["看过了"]}
+        )
+        self.assertEqual(stats["catchphrases"]["看过了"]["streak"], 1)
+        self.assertIn("怪词", stats["catchphrases"])
 
 
 if __name__ == "__main__":

@@ -63,6 +63,7 @@ from modules.personality.group_learning import (
     filter_catchphrases,
     load_all_learned,
     load_universal_style,
+    merge_flavor_history,
     recent_messages_by_session,
     sanitize_nicknames,
     save_learned,
@@ -7433,6 +7434,11 @@ class GroupChatBot:
                     row["name"] for row in rows
                     if row["name"] and row["name"].casefold() not in {"群友", "未知", "unknown", "user"}
                 }
+                # 只认窗口里发过言的人会漏：群友这几周没说话，他的简称就
+                # 不在 member_names 里，于是「森」这种从「喵～晓森」截出来
+                # 的字反而被当成 Bot 的称呼。把黑话表里标成"群友昵称"的
+                # 词条也并进来，让子串校验能覆盖到。
+                member_names.update(await self._alias_member_names(session_id))
                 extracted = await self._extract_group_flavor(
                     group_id, rows, member_names, min_samples=min_samples
                 )
@@ -7440,20 +7446,21 @@ class GroupChatBot:
             memes = await self._learned_memes(session_id)
             if memes:
                 flavor["memes"] = memes
-            # 模型这一轮没给称呼/口头禅，不等于群里没人这么说了（更可能是
-            # 这次没提炼出来）。空结果不覆盖上一轮的，避免数据在一轮轮之间
-            # 来回丢。读到垃圾词由 _group_flavor_for 再兜一层。
-            previous = ((self._learned.get(group_id) or {}).get("flavor") or {})
-            for key in ("bot_nicknames", "catchphrases"):
-                if not flavor.get(key) and isinstance(previous.get(key), list):
-                    # 沿用旧值时也洗一遍：老文件里可能留着「？？？」「戳一戳」
-                    # 这类当初没被挡住的词，不能因为"沿用"又留一轮。
-                    carried = filter_catchphrases(previous[key])
-                    if carried:
-                        flavor[key] = carried
+            # 口头禅走跨轮计分：连着两轮出现的词不会因为这一轮模型没提炼
+            # 到而消失，一次性热词会自然过期。称呼/梗仍以本轮为准（上轮
+            # 称呼在本轮为空时由 merge 内部沿用）。
+            previous_record = self._learned.get(group_id) or {}
+            previous = (previous_record.get("flavor") or {})
+            previous_stats = (previous_record.get("flavor_stats") or {})
+            flavor, flavor_stats = merge_flavor_history(
+                previous, previous_stats, flavor
+            )
             if flavor:
                 save_learned(
-                    self.config_path, group_id, {"flavor": flavor}, replace=True
+                    self.config_path,
+                    group_id,
+                    {"flavor": flavor, "flavor_stats": flavor_stats},
+                    replace=True,
                 )
                 result["flavor"] = flavor
                 logger.info(
@@ -7474,6 +7481,32 @@ class GroupChatBot:
             result["error"] = str(exc)
         return result
 
+    async def _alias_member_names(self, session_id: str) -> set[str]:
+        """从黑话表里捞「群友昵称」类词条，补充群友名集合。
+
+        窗口里发过言的人只覆盖最近一周活跃的群友；而「森」这种简称来自
+        长期称呼（喵～晓森 / 牢森 / 森书记），得靠黑话表补上，否则拦不住
+        把群友简称学成 Bot 称呼。
+        """
+        try:
+            rows = await self.memory_storage.list_slang(session=session_id)
+        except Exception as exc:
+            logger.debug("[群风格] 读取黑话表失败：%s", exc)
+            return set()
+        markers = ("群友", "昵称", "称呼", "群成员", "戏称")
+        names: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            term = str(row.get("term") or "").strip()
+            meaning = str(row.get("meaning") or "")
+            if not term or len(term) > 12:
+                continue
+            if not any(marker in meaning for marker in markers):
+                continue
+            names.add(term)
+        return names
+
     async def _extract_group_flavor(
         self,
         group_id: str,
@@ -7492,6 +7525,9 @@ class GroupChatBot:
         provider = self._get_provider_for_role("expression_learning")
         if not provider:
             return {}
+        # 只在"直接对 Bot 说"的消息里找称呼：闲聊里冒出来的短词多半是别的
+        # 群友的简称（「森」= 晓森），拿它当 Bot 的称呼会让提示词写错。
+        bot_texts = [row["content"] for row in rows if row.get("to_bot")]
 
         lines = []
         for row in rows[-300:]:
@@ -7535,6 +7571,7 @@ class GroupChatBot:
             known_names=bot_names,
             member_names=member_names,
             min_hits=2,
+            bot_texts=bot_texts,
         )
         if nicknames:
             flavor["bot_nicknames"] = nicknames

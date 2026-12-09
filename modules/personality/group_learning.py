@@ -347,14 +347,18 @@ def verify_candidates(candidates: Iterable[str], texts: Iterable[str], min_hits:
 
 def recent_messages_by_session(
     memories: Iterable[Any], session_id: str, hours: int = 168, limit: int = 800
-) -> list[dict[str, str]]:
-    """从记忆里筛出某群近期真人消息，返回 ``{"name","content"}`` 列表。
+) -> list[dict[str, Any]]:
+    """从记忆里筛出某群近期真人消息，返回 ``{"name","content","to_bot"}``。
 
     排除 Bot 自己的发言和「一张图，看不清画面」这类占位：它们既不代表
     群友的说话习惯，也会把句长统计带偏。
+
+    ``to_bot`` 标记这条消息是不是直接对 Bot 说的（@ 或引用）：学习「群友
+    怎么称呼 Bot」时只有这一部分算证据，普通闲聊里出现的短词多半是别的
+    群友的简称。
     """
     since = datetime.now() - timedelta(hours=max(1, int(hours)))
-    rows: list[tuple[Any, str, str]] = []
+    rows: list[tuple[Any, str, str, bool]] = []
     for memory in memories:
         if getattr(memory, "source_session", "") != session_id:
             continue
@@ -368,11 +372,12 @@ def recent_messages_by_session(
         if not content:
             continue
         name = str(meta.get("sender_name") or "").strip()
-        rows.append((created, name, content))
+        to_bot = bool(meta.get("mentioned_me") or meta.get("directed_to_bot"))
+        rows.append((created, name, content, to_bot))
     rows.sort(key=lambda item: item[0] or datetime.min)
     return [
-        {"name": name, "content": content}
-        for _, name, content in rows[-limit:]
+        {"name": name, "content": content, "to_bot": to_bot}
+        for _, name, content, to_bot in rows[-limit:]
     ]
 
 
@@ -394,26 +399,47 @@ def sanitize_nicknames(
     known_names: Iterable[str] = (),
     member_names: Iterable[str] = (),
     min_hits: int = 2,
+    bot_texts: Iterable[str] | None = None,
 ) -> list[str]:
     """筛出「群友确实这么叫 Bot」的称呼。
 
-    三道关：字面出现过至少 ``min_hits`` 次、不是群友自己的名字（否则会把
+    四道关：字面出现过至少 ``min_hits`` 次、不是群友自己的名字（否则会把
     某个人的外号当成 Bot 的称呼）、不是 Bot 本来就叫的名字（那一条没有
-    任何信息量）。已知名字的派生形式（如「丽丝」「小艾姐」）会保留。
+    任何信息量）、并且（若给了 ``bot_texts``）确实在直接对 Bot 说的话里
+    出现过。已知名字的派生形式（如「丽丝」「小艾姐」）会保留。
 
     校验前先把已知名字从语料里抹掉：否则满屏「爱丽丝」会让「丽丝」白捡
     几十次命中，看起来像群友单独这么叫，其实一次都没有。
+
+    ``member_names`` 与候选词互为子串时同样拒绝：「森」在群里是「喵～晓森」
+    「牢森」「森书记」的简称，字面命中两位数，但它指的是群友而不是 Bot。
     """
     known = [str(item).strip() for item in known_names if str(item).strip()]
-    members = {str(item).strip().casefold() for item in member_names if str(item).strip()}
+    members = {
+        str(item).strip().casefold()
+        for item in member_names
+        if str(item).strip()
+    }
     corpus = [str(text or "") for text in texts if str(text or "").strip()]
     for name in sorted(known, key=len, reverse=True):
         corpus = [text.replace(name, " ") for text in corpus]
+    addressed = [
+        str(text or "") for text in (bot_texts or []) if str(text or "").strip()
+    ]
+
+    def _is_member_variant(term: str) -> bool:
+        key = term.casefold()
+        return any(key in name or name in key for name in members if name)
 
     kept: list[str] = []
     for candidate in verify_candidates(candidates, corpus, min_hits=min_hits):
         key = candidate.casefold()
         if key in members or candidate in known or candidate in kept:
+            continue
+        if _is_member_variant(candidate):
+            continue
+        if addressed and not any(candidate in text for text in addressed):
+            # 只在闲聊里出现过、没人拿它叫过 Bot：不当称呼。
             continue
         if candidate.isdigit() or not _has_meaningful_chars(candidate):
             continue
@@ -423,3 +449,108 @@ def sanitize_nicknames(
         if len(kept) >= 6:
             break
     return kept
+
+
+# --- 口头禅的跨轮记忆 -----------------------------------------------------
+# 学到的口头禅以前是"每轮完整快照"：模型这一轮没提炼到就没了，实测
+# 「我操、喵的」这类连着两轮出现的词也会在第三轮消失。改成跨轮计分后，
+# 稳定出现的词能留住，一次性热词会自然过期。
+
+# 连着出现几轮就算"稳定"：稳定词不再因为一两轮没出现被删掉。
+STABLE_STREAK = 3
+# 还没稳定的词，连续几轮没出现才删。
+MISS_TOLERANCE = 2
+# 稳定词多久没出现算过期。
+STABLE_EXPIRY_DAYS = 30
+MAX_CATCHPHRASES = 6
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    """解析上次出现时间；脏数据当没有，不阻断学习。"""
+    if isinstance(value, datetime):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def merge_flavor_history(
+    previous_flavor: dict[str, Any] | None,
+    previous_stats: dict[str, Any] | None,
+    current_flavor: dict[str, Any] | None,
+    max_items: int = MAX_CATCHPHRASES,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """把本轮口头禅和历史计分合并，返回 (新的 flavor, 新的 stats)。
+
+    规则：
+    - 本轮出现：``streak + 1``、``miss`` 归零
+    - 本轮没出现：``miss + 1``，先留着
+    - ``miss`` 达到 ``MISS_TOLERANCE`` 且还没稳定：删掉
+    - ``streak`` 达到 ``STABLE_STREAK`` 的词视为稳定，只有
+      ``STABLE_EXPIRY_DAYS`` 天没出现才过期
+
+    其它键（``memes`` / ``bot_nicknames``）以本轮为准，不参与计分。
+    """
+    now = now or datetime.now()
+    current = dict(current_flavor or {})
+    previous = dict(previous_flavor or {})
+    stats = dict((previous_stats or {}).get("catchphrases") or {})
+
+    merged: dict[str, dict[str, Any]] = {}
+    current_terms = [
+        str(term).strip()
+        for term in (current.get("catchphrases") or [])
+        if str(term).strip()
+    ]
+    for term in current_terms:
+        raw = stats.get(term)
+        entry = dict(raw) if isinstance(raw, dict) else {}
+        entry["streak"] = int(entry.get("streak") or 0) + 1
+        entry["miss"] = 0
+        entry["last_seen"] = now.isoformat(timespec="seconds")
+        merged[term] = entry
+
+    seen = set(current_terms)
+    for term, raw in stats.items():
+        term = str(term).strip()
+        if not term or term in seen:
+            continue
+        entry = dict(raw) if isinstance(raw, dict) else {}
+        entry["miss"] = int(entry.get("miss") or 0) + 1
+        if int(entry.get("streak") or 0) >= STABLE_STREAK:
+            last_seen = _parse_timestamp(entry.get("last_seen"))
+            if last_seen is None or (now - last_seen).days < STABLE_EXPIRY_DAYS:
+                merged[term] = entry
+            continue
+        if entry["miss"] < MISS_TOLERANCE:
+            merged[term] = entry
+
+    ordered = sorted(
+        merged.items(),
+        key=lambda item: (
+            -int(item[1].get("streak") or 0),
+            int(item[1].get("miss") or 0),
+            item[0],
+        ),
+    )[: max(1, int(max_items))]
+
+    flavor = dict(current)
+    phrases = [term for term, _ in ordered]
+    if phrases:
+        flavor["catchphrases"] = phrases
+    else:
+        flavor.pop("catchphrases", None)
+    # 沿用上轮称呼时，仍然先洗一遍通用词（老文件里可能留着「？？？」这类）。
+    if not flavor.get("bot_nicknames") and isinstance(
+        previous.get("bot_nicknames"), list
+    ):
+        carried = filter_catchphrases(previous["bot_nicknames"])
+        if carried:
+            flavor["bot_nicknames"] = carried
+
+    return flavor, {"catchphrases": {term: entry for term, entry in ordered}}
