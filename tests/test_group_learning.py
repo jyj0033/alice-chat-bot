@@ -396,11 +396,22 @@ class MergeFlavorHistoryTests(unittest.TestCase):
         self.assertEqual(len(flavor["catchphrases"]), 6)
         self.assertEqual(len(stats["catchphrases"]), 6)
 
-    def test_empty_round_keeps_previous_nicknames(self):
+    def test_empty_round_clears_nicknames(self):
+        # 称呼不沿用：上一轮学错的「玲」不能靠"本轮为空就沿用"一直活下去。
         flavor, _ = merge_flavor_history(
-            {"bot_nicknames": ["小艾姐"]}, {}, {"catchphrases": []}
+            {"bot_nicknames": ["玲"]}, {}, {"catchphrases": []}
         )
-        self.assertEqual(flavor["bot_nicknames"], ["小艾姐"])
+        self.assertNotIn("bot_nicknames", flavor)
+
+    def test_old_format_seeds_catchphrase_streak(self):
+        # 老文件只有 flavor、没有 flavor_stats：上轮口头禅按 streak=1 起步，
+        # 不能因为升级后第一轮模型没提到就被判成"从没出现过"。
+        flavor, stats = merge_flavor_history(
+            {"catchphrases": ["看过了"]}, {}, {"catchphrases": []}
+        )
+        self.assertIn("看过了", flavor["catchphrases"])
+        self.assertEqual(stats["catchphrases"]["看过了"]["streak"], 1)
+        self.assertEqual(stats["catchphrases"]["看过了"]["miss"], 1)
 
     def test_broken_stats_do_not_crash(self):
         flavor, stats = merge_flavor_history(

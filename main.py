@@ -7493,7 +7493,7 @@ class GroupChatBot:
         except Exception as exc:
             logger.debug("[群风格] 读取黑话表失败：%s", exc)
             return set()
-        markers = ("群友", "昵称", "称呼", "群成员", "戏称")
+        markers = ("群友", "昵称", "称呼", "群成员", "成员", "群内", "戏称")
         names: set[str] = set()
         for row in rows:
             if not isinstance(row, dict):

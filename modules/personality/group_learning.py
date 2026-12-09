@@ -500,6 +500,13 @@ def merge_flavor_history(
     current = dict(current_flavor or {})
     previous = dict(previous_flavor or {})
     stats = dict((previous_stats or {}).get("catchphrases") or {})
+    if not stats:
+        # 从旧格式（只有 flavor、没有 flavor_stats）迁移：把上轮口头禅按
+        # streak=1 起步，否则升级后的第一轮就会把它们当成"从未出现过"。
+        for term in previous.get("catchphrases") or []:
+            term = str(term).strip()
+            if term and term not in stats:
+                stats[term] = {"streak": 1, "miss": 0, "last_seen": None}
 
     merged: dict[str, dict[str, Any]] = {}
     current_terms = [
@@ -545,12 +552,9 @@ def merge_flavor_history(
         flavor["catchphrases"] = phrases
     else:
         flavor.pop("catchphrases", None)
-    # 沿用上轮称呼时，仍然先洗一遍通用词（老文件里可能留着「？？？」这类）。
-    if not flavor.get("bot_nicknames") and isinstance(
-        previous.get("bot_nicknames"), list
-    ):
-        carried = filter_catchphrases(previous["bot_nicknames"])
-        if carried:
-            flavor["bot_nicknames"] = carried
+    # 称呼不沿用：这一轮模型没给出称呼就写空。称呼是最容易学错、又直接
+    # 进提示词的字段（把群友简称「玲」「森」当成 Bot 的称呼），宁可缺一轮，
+    # 也不能让上一轮的错值靠"沿用"一直活下来。口头禅有跨轮计分兜着，
+    # 不需要这种沿用。
 
     return flavor, {"catchphrases": {term: entry for term, entry in ordered}}
