@@ -491,8 +491,11 @@ def merge_flavor_history(
     - 本轮出现：``streak + 1``、``miss`` 归零
     - 本轮没出现：``miss + 1``，先留着
     - ``miss`` 达到 ``MISS_TOLERANCE`` 且还没稳定：删掉
-    - ``streak`` 达到 ``STABLE_STREAK`` 的词视为稳定，只有
-      ``STABLE_EXPIRY_DAYS`` 天没出现才过期
+    - ``streak`` 达到 ``STABLE_STREAK`` 的词视为稳定，不会因为一两轮没出现
+      被删
+    - 本轮模型一个口头禅都没给（空结果）时不计 ``miss``：群安静或这次提取
+      失败不等于这些词没人说了
+    - 任何词 ``STABLE_EXPIRY_DAYS`` 天没出现都过期
 
     其它键（``memes`` / ``bot_nicknames``）以本轮为准，不参与计分。
     """
@@ -514,6 +517,10 @@ def merge_flavor_history(
         for term in (current.get("catchphrases") or [])
         if str(term).strip()
     ]
+    # 模型这一轮一个口头禅都没提炼到（群安静、或者这次提取失败）不算"消失"：
+    # 不加 miss，否则连着两轮空手就把历史词全清掉了。只有模型给了结果、
+    # 但那份结果里没有某个词，才说明它可能不再说了。
+    empty_round = not current_terms
     for term in current_terms:
         raw = stats.get(term)
         entry = dict(raw) if isinstance(raw, dict) else {}
@@ -528,11 +535,16 @@ def merge_flavor_history(
         if not term or term in seen:
             continue
         entry = dict(raw) if isinstance(raw, dict) else {}
+        last_seen = _parse_timestamp(entry.get("last_seen"))
+        if last_seen is not None and (now - last_seen).days >= STABLE_EXPIRY_DAYS:
+            # 太久没出现，不管稳不稳定都过期。
+            continue
+        if empty_round:
+            merged[term] = entry
+            continue
         entry["miss"] = int(entry.get("miss") or 0) + 1
         if int(entry.get("streak") or 0) >= STABLE_STREAK:
-            last_seen = _parse_timestamp(entry.get("last_seen"))
-            if last_seen is None or (now - last_seen).days < STABLE_EXPIRY_DAYS:
-                merged[term] = entry
+            merged[term] = entry
             continue
         if entry["miss"] < MISS_TOLERANCE:
             merged[term] = entry

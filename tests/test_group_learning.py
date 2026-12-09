@@ -411,7 +411,23 @@ class MergeFlavorHistoryTests(unittest.TestCase):
         )
         self.assertIn("看过了", flavor["catchphrases"])
         self.assertEqual(stats["catchphrases"]["看过了"]["streak"], 1)
-        self.assertEqual(stats["catchphrases"]["看过了"]["miss"], 1)
+        self.assertEqual(stats["catchphrases"]["看过了"]["miss"], 0)
+
+    def test_empty_round_does_not_count_miss(self):
+        # 模型这一轮什么都没给：不是"这个词没人说了"，不计 miss。
+        flavor = {"catchphrases": ["看过了"]}
+        stats = {"catchphrases": {"看过了": {"streak": 1, "miss": 0, "last_seen": datetime.now().isoformat()}}}
+        for _ in range(3):
+            flavor, stats = merge_flavor_history(flavor, stats, {"catchphrases": []})
+        self.assertIn("看过了", flavor["catchphrases"])
+        self.assertEqual(stats["catchphrases"]["看过了"]["miss"], 0)
+
+    def test_empty_round_still_expires_old_terms(self):
+        last_seen = (datetime.now() - timedelta(days=40)).isoformat()
+        flavor = {"catchphrases": ["看过了"]}
+        stats = {"catchphrases": {"看过了": {"streak": 2, "miss": 0, "last_seen": last_seen}}}
+        flavor, _ = merge_flavor_history(flavor, stats, {"catchphrases": []})
+        self.assertNotIn("看过了", flavor.get("catchphrases") or [])
 
     def test_broken_stats_do_not_crash(self):
         flavor, stats = merge_flavor_history(
