@@ -3456,13 +3456,89 @@ class GroupChatBot:
         decision = self._reply_task_decisions.get(session_id) or {}
         if decision.get("explicit_directed") or decision.get("sending_started"):
             return False
+        # 普通插话只对触发它的那一轮有效，但"有效"的判据是**对话对象没变**：
+        # 群里有人接着闲聊，不该让一条已经判定该说、正在生成的草稿作废
+        # （实测约 45% 的插话死在这条机械信号上）。只有新消息明确叫 Bot、
+        # 或明确指向别人（@/引用）时，才把这一轮让出去。
+        if not self._interjection_target_shifted(message):
+            return False
 
         task.cancel()
         logger.info(
-            "[发送复核] 新群消息到达，取消未完成的普通插话：%s",
+            "[发送复核] 新消息换了对话对象，取消未完成的普通插话：%s",
             message.message_id or message.sender_id or session_id,
         )
         return True
+
+    def _interjection_target_shifted(self, item) -> bool:
+        """这条群消息是否把对话对象换走了。
+
+        只有「有人在叫 Bot」或「这条消息明确指向别人（@ / 引用）」才算换
+        对象；群友之间单纯接着闲聊不改变对象，旧插话不必因此作废。
+        """
+        self_id = str((self.config.get("qq") or {}).get("self_id", "") or "")
+        if getattr(item, "directed_to_bot", False):
+            return True
+        if getattr(item, "mentioned_me", False):
+            return True
+        mentioned = [
+            str(user_id)
+            for user_id in (getattr(item, "mentioned_user_ids", None) or [])
+            if str(user_id)
+        ]
+        if any(user_id != self_id for user_id in mentioned):
+            return True
+        reply_to_qq = str(getattr(item, "reply_to_qq", "") or "")
+        if reply_to_qq:
+            return bool(self_id) and reply_to_qq != self_id
+        if str(getattr(item, "reply_to_id", "") or ""):
+            # 平台没给出被引用者 qq：无法确认是在跟 Bot 说话，宁可让位。
+            return True
+        return False
+
+    def _interjection_max_new_messages(self) -> int:
+        """生成期间最多容忍多少条新消息；超过就当话题已经跑掉了。"""
+        try:
+            value = int(
+                (self.config.get("reply") or {}).get(
+                    "interjection_max_new_messages", 3
+                )
+            )
+        except (TypeError, ValueError):
+            value = 3
+        return max(1, value)
+
+    def _interjection_draft_stale(self, session_id: str, decision: dict | None) -> bool:
+        """生成期间的草稿是否已经过时：只有换对象或话题跑远才算。
+
+        旧逻辑是"窗口里出现任何新群消息即作废"，实测把大量已经判定该说、
+        也已经生成完的插话丢掉了。现在改成看内容：新消息里有指向别人的
+        信号，或纯粹的新消息堆到阈值条数，才判过期。
+        """
+        marker = (decision or {}).get("context_marker")
+        if not marker:
+            return False
+        try:
+            recent = self.context_manager.get_window(session_id).get_recent(40)
+        except Exception:
+            return False
+        newer = []
+        passed = False
+        for item in recent:
+            if not passed:
+                if (
+                    not getattr(item, "is_bot", False)
+                    and self._context_marker(item) == marker
+                ):
+                    passed = True
+                continue
+            if not getattr(item, "is_bot", False):
+                newer.append(item)
+        if not newer:
+            return False
+        if any(self._interjection_target_shifted(item) for item in newer):
+            return True
+        return len(newer) >= self._interjection_max_new_messages()
 
     def _context_marker_for_message(self, session_id: str, message: Message):
         """返回某条入站消息在窗口中的标记，而不是调用时刻的 latest 标记。"""
@@ -4307,10 +4383,9 @@ class GroupChatBot:
             if (
                 message.message_type == "group"
                 and not explicit_directed
-                and decision.get("context_marker")
-                != self._latest_user_context_marker(session_id)
+                and self._interjection_draft_stale(session_id, decision)
             ):
-                logger.info("[发送复核] 生成期间出现新消息，放弃过期草稿")
+                logger.info("[发送复核] 生成期间话题已跑远，放弃过期草稿")
                 return
             if action_plan:
                 cancel, cancel_reason = self.conversation_floor_manager.should_cancel(
